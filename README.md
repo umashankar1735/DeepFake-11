@@ -68,5 +68,6 @@ confidence: Prediction confidence in %
 ## 🤝 Team
 - K.Sai Uma Shankar
 - G. Ram Trilok
+- A. Shiva Krishna
 - R. Navaneeth
 - G. Manideep
