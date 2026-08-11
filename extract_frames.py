@@ -5,11 +5,18 @@ from pathlib import Path
 
 BASE_DIR = Path(__file__).resolve().parent
 metadata_path = BASE_DIR / "data" / "metadata.json"
+if not metadata_path.exists():
+    metadata_path = BASE_DIR / "metadata.json"
+
 dataset_dir = BASE_DIR / "data" / "train_sample_videos"
 output_dir = BASE_DIR / "data" / "extracted_frames"
 
 if not metadata_path.exists():
-    print(f"[✗] ERROR: metadata.json NOT found at {metadata_path}")
+    print(f"ERROR: metadata.json not found at {metadata_path}")
+    exit(1)
+
+if not dataset_dir.exists():
+    print(f"ERROR: video dataset folder not found at {dataset_dir}")
     exit(1)
 
 os.makedirs(output_dir, exist_ok=True)
@@ -22,7 +29,7 @@ for video_file, info in metadata.items():
     video_path = dataset_dir / video_file
 
     if not video_path.exists():
-        print(f"[!] Missing: {video_file}")
+        print(f"Missing: {video_file}")
         continue
 
     cap = cv2.VideoCapture(str(video_path))
@@ -34,6 +41,6 @@ for video_file, info in metadata.items():
         filename = f"{Path(video_file).stem}_{label}.jpg"
         output_path = output_dir / filename
         cv2.imwrite(str(output_path), frame)
-        print(f"[✓] Saved: {output_path}")
+        print(f"Saved: {output_path}")
     else:
-        print(f"[!] Failed: {video_file}")
+        print(f"Failed: {video_file}")

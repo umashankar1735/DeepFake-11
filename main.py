@@ -7,25 +7,41 @@ from PIL import Image
 import cv2
 import os
 import shutil
-import pickle
 from pathlib import Path
 
-# === 1. Setup base dir and model path ===
 BASE_DIR = Path(__file__).resolve().parent
-MODEL_PATH = BASE_DIR / "deepfake_model.pkl"
+MODEL_PATH = BASE_DIR / "deepfake_model.pth"
+LEGACY_MODEL_PATH = BASE_DIR / "deepfake_model.pkl"
 
-# === 2. Load the .pkl model ===
-with open(MODEL_PATH, "rb") as f:
-    model = pickle.load(f)
-model.eval()
 
-# === 3. Transform for input images ===
+def load_model():
+    from torchvision import models
+
+    model = models.resnet18(weights=None)
+    model.fc = torch.nn.Linear(model.fc.in_features, 2)
+
+    if MODEL_PATH.exists():
+        model.load_state_dict(torch.load(MODEL_PATH, map_location=torch.device("cpu")))
+    elif LEGACY_MODEL_PATH.exists():
+        import joblib
+
+        model = joblib.load(LEGACY_MODEL_PATH)
+    else:
+        raise FileNotFoundError(
+            f"Model checkpoint not found. Train the model first or add {MODEL_PATH.name}."
+        )
+
+    model.eval()
+    return model
+
+
+model = load_model()
+
 transform = transforms.Compose([
     transforms.Resize((128, 128)),
     transforms.ToTensor()
 ])
 
-# === 4. FastAPI app setup ===
 app = FastAPI()
 
 # Allow CORS for frontend
@@ -37,7 +53,7 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-# === 5. Frame extraction from uploaded video ===
+
 def extract_frame(video_path, frame_number=30):
     cap = cv2.VideoCapture(str(video_path))
     cap.set(cv2.CAP_PROP_POS_FRAMES, frame_number)
@@ -49,7 +65,7 @@ def extract_frame(video_path, frame_number=30):
         return frame_path
     return None
 
-# === 6. Predict using model ===
+
 def predict_image(image_path):
     image = Image.open(image_path).convert("RGB")
     image = transform(image).unsqueeze(0)
@@ -60,7 +76,7 @@ def predict_image(image_path):
         confidence = probabilities[0][prediction].item()
     return ("FAKE" if prediction == 1 else "REAL", confidence)
 
-# === 7. Upload API endpoint ===
+
 @app.post("/predict/")
 async def predict(file: UploadFile = File(...)):
     temp_video_dir = BASE_DIR / "temp_videos"
@@ -79,6 +95,6 @@ async def predict(file: UploadFile = File(...)):
     else:
         return {"error": "Frame extraction failed"}
 
-# === 8. Run server ===
+
 if __name__ == "__main__":
     uvicorn.run(app, host="0.0.0.0", port=8000)

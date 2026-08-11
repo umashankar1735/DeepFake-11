@@ -1,5 +1,7 @@
 venv/
+.venv/
 __pycache__/
+*.py[cod]
 *.pkl
 *.pth
 *.pt
@@ -10,5 +12,9 @@ __pycache__/
 *.mov
 *.zip
 train_sample_videos/
+data/train_sample_videos/
+temp_frame*.jpg
+temp_frames/
+temp_videos/
 .DS_Store
 .env
