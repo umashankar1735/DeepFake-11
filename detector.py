@@ -1,11 +1,11 @@
 from __future__ import annotations
 
 import io
+import json
 import os
 import tempfile
 from pathlib import Path
 
-import joblib
 import numpy as np
 from PIL import Image, ImageDraw
 
@@ -16,16 +16,39 @@ except Exception:
 
 BASE_DIR = Path(__file__).resolve().parent
 MODELS_DIR = BASE_DIR / "models"
+ULTRAFACE_ONNX_PATH = MODELS_DIR / "ultraface_320.onnx"
 ONNX_RESNET_PATH = MODELS_DIR / "deepfake_resnet18.onnx"
 FP16_RESNET_PATH = MODELS_DIR / "deepfake_resnet18_fp16.pth"
 ROOT_RESNET_PATH = BASE_DIR / "deepfake_model.pth"
-FORENSIC_GB_PATH = MODELS_DIR / "forensic_gb.joblib"
+FORENSIC_MLP_PATH = MODELS_DIR / "forensic_mlp.json"
 
+_ULTRAFACE_CACHE = None
 _ONNX_CACHE = None
 _RESNET_CACHE = None
-_FORENSIC_CACHE = None
+_FORENSIC_MLP_CACHE = None
 _FACE_CASCADE_CACHE = None
 _FACE_CASCADE_TRIED = False
+
+
+def _ort_session(path: Path):
+    import onnxruntime as ort
+
+    opts = ort.SessionOptions()
+    opts.log_severity_level = 3
+    return ort.InferenceSession(str(path), sess_options=opts, providers=["CPUExecutionProvider"])
+
+
+def _load_ultraface():
+    global _ULTRAFACE_CACHE
+    if _ULTRAFACE_CACHE is not None:
+        return _ULTRAFACE_CACHE
+    if not ULTRAFACE_ONNX_PATH.exists():
+        return None
+    try:
+        _ULTRAFACE_CACHE = _ort_session(ULTRAFACE_ONNX_PATH)
+        return _ULTRAFACE_CACHE
+    except Exception:
+        return None
 
 
 def _get_face_cascade():
@@ -51,11 +74,7 @@ def _load_onnx_resnet():
     if not ONNX_RESNET_PATH.exists():
         return None
     try:
-        import onnxruntime as ort
-
-        _ONNX_CACHE = ort.InferenceSession(
-            str(ONNX_RESNET_PATH), providers=["CPUExecutionProvider"]
-        )
+        _ONNX_CACHE = _ort_session(ONNX_RESNET_PATH)
         return _ONNX_CACHE
     except Exception:
         return None
@@ -89,80 +108,130 @@ def _load_resnet():
         return None
 
 
-def _load_forensic_gb():
-    global _FORENSIC_CACHE
-    if _FORENSIC_CACHE is not None:
-        return _FORENSIC_CACHE
-    if not FORENSIC_GB_PATH.exists():
+def _load_forensic_mlp():
+    global _FORENSIC_MLP_CACHE
+    if _FORENSIC_MLP_CACHE is not None:
+        return _FORENSIC_MLP_CACHE
+    if not FORENSIC_MLP_PATH.exists():
         return None
     try:
-        _FORENSIC_CACHE = joblib.load(FORENSIC_GB_PATH)
-        return _FORENSIC_CACHE
+        data = json.loads(FORENSIC_MLP_PATH.read_text(encoding="utf-8"))
+        _FORENSIC_MLP_CACHE = {
+            "mean": np.array(data["mean"], dtype=np.float32),
+            "scale": np.where(np.array(data["scale"], dtype=np.float32) == 0, 1.0, np.array(data["scale"], dtype=np.float32)),
+            "coefs": [np.array(c, dtype=np.float32) for c in data["coefs"]],
+            "intercepts": [np.array(b, dtype=np.float32) for b in data["intercepts"]],
+        }
+        return _FORENSIC_MLP_CACHE
     except Exception:
         return None
 
 
+def _predict_forensic_mlp_prob(vec: np.ndarray) -> float | None:
+    m = _load_forensic_mlp()
+    if m is None:
+        return None
+    x = (vec.astype(np.float32) - m["mean"]) / m["scale"]
+    for i, (w, b) in enumerate(zip(m["coefs"], m["intercepts"])):
+        x = x @ w + b
+        if i < len(m["coefs"]) - 1:
+            x = np.maximum(0.0, x)
+    # Final layer outputs single logit (binary MLPClassifier in scikit-learn)
+    logit = float(x.ravel()[0])
+    return float(1.0 / (1.0 + np.exp(-np.clip(logit, -30.0, 30.0))))
+
+
 def get_engine_status() -> dict:
     resnet_ok = (_load_onnx_resnet() is not None) or (_load_resnet() is not None)
-    forensic_ok = _load_forensic_gb() is not None
+    forensic_ok = _load_forensic_mlp() is not None
+    ultra_ok = _load_ultraface() is not None
     if resnet_ok and forensic_ok:
-        label = "ResNet-18 (ONNX) + Forensic Spectral/ELA Ensemble"
+        label = "ResNet-18 (ONNX) + Spectral/ELA Ensemble"
     elif resnet_ok:
         label = "ResNet-18 Deep Classifier (ONNX)"
     elif forensic_ok:
-        label = "Forensic Spectral/ELA Classifier"
+        label = "Spectral/ELA Forensic Classifier"
     else:
         label = "Heuristic Forensic Fallback"
     return {
         "resnet_loaded": resnet_ok,
         "forensic_loaded": forensic_ok,
+        "ultraface_loaded": ultra_ok,
         "engine_label": label,
     }
 
 
 def detect_largest_face_rgb(rgb: np.ndarray):
-    """Locate the primary face bounding box via OpenCV Haar Cascade if available; fallback to portrait center crop."""
+    """Locate the primary face via pure-ONNX UltraFace (cloud-safe) with Haar Cascade & portrait-crop fallbacks."""
     h_img, w_img = rgb.shape[:2]
     annotated = rgb.copy()
-    cascade = _get_face_cascade()
-    faces = ()
+    bbox = None
+    face_found = False
+    roi = None
 
-    if cascade is not None:
+    # 1. Pure-ONNX UltraFace (zero OpenCV C-extension dependency)
+    uf = _load_ultraface()
+    if uf is not None:
         try:
-            gray = cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY)
-            faces = cascade.detectMultiScale(gray, scaleFactor=1.1, minNeighbors=4, minSize=(40, 40))
+            resized = Image.fromarray(rgb).resize((320, 240))
+            arr = (np.array(resized, dtype=np.float32) - 127.0) / 128.0
+            inp = np.transpose(arr, (2, 0, 1))[None, ...]
+            scores, boxes = uf.run(None, {uf.get_inputs()[0].name: inp})
+            face_scores = scores[0, :, 1]
+            best_i = int(np.argmax(face_scores))
+            if float(face_scores[best_i]) >= 0.60:
+                nx1, ny1, nx2, ny2 = boxes[0, best_i]
+                x = max(0, int(nx1 * w_img))
+                y = max(0, int(ny1 * h_img))
+                x2 = min(w_img, int(nx2 * w_img))
+                y2 = min(h_img, int(ny2 * h_img))
+                w, h = max(1, x2 - x), max(1, y2 - y)
+                pad = int(0.16 * max(w, h))
+                x0, y0 = max(0, x - pad), max(0, y - pad)
+                x1, y1 = min(w_img, x2 + pad), min(h_img, y2 + pad)
+                roi = rgb[y0:y1, x0:x1]
+                bbox = (x, y, w, h)
+                face_found = True
         except Exception:
-            faces = ()
+            roi = None
 
-    if len(faces) > 0:
-        x, y, w, h = max(faces, key=lambda b: int(b[2]) * int(b[3]))
-        pad = int(0.18 * max(w, h))
-        x0, y0 = max(0, x - pad), max(0, y - pad)
-        x1, y1 = min(w_img, x + w + pad), min(h_img, y + h + pad)
-        roi = rgb[y0:y1, x0:x1]
+    # 2. Secondary fallback: OpenCV Haar Cascade if available
+    if roi is None:
+        cascade = _get_face_cascade()
+        if cascade is not None:
+            try:
+                gray = cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY)
+                faces = cascade.detectMultiScale(gray, scaleFactor=1.1, minNeighbors=3, minSize=(28, 28))
+                if len(faces) > 0:
+                    x, y, w, h = max(faces, key=lambda b: int(b[2]) * int(b[3]))
+                    pad = int(0.18 * max(w, h))
+                    x0, y0 = max(0, x - pad), max(0, y - pad)
+                    x1, y1 = min(w_img, x + w + pad), min(h_img, y + h + pad)
+                    roi = rgb[y0:y1, x0:x1]
+                    bbox = (int(x), int(y), int(w), int(h))
+                    face_found = True
+            except Exception:
+                roi = None
+
+    if face_found and bbox is not None:
+        x, y, w, h = bbox
         pil_ann = Image.fromarray(annotated)
         draw = ImageDraw.Draw(pil_ann)
-        draw.rectangle([int(x), int(y), int(x + w), int(y + h)], outline=(16, 185, 129), width=max(2, w_img // 320))
+        draw.rectangle([x, y, x + w, y + h], outline=(16, 185, 129), width=max(2, w_img // 320))
         annotated = np.array(pil_ann)
-        face_found = True
-        bbox = (int(x), int(y), int(w), int(h))
     else:
-        y0, y1 = h_img // 6, (5 * h_img) // 6
-        x0, x1 = w_img // 6, (5 * w_img) // 6
+        y0, y1 = h_img // 10, (7 * h_img) // 10
+        x0, x1 = w_img // 5, (4 * w_img) // 5
         roi = rgb[y0:y1, x0:x1]
         if roi.size == 0:
             roi = rgb
-        face_found = False
-        bbox = None
 
     return roi, bbox, face_found, annotated
 
 
 def _laplacian_np(gray: np.ndarray) -> np.ndarray:
     p = np.pad(gray, 1, mode="edge")
-    return (
-        p[:-2, 1:-1] + p[2:, 1:-1] + p[1:-1, :-2] + p[1:-1, 2:] - 4.0 * p[1:-1, 1:-1]
-    )
+    return p[:-2, 1:-1] + p[2:, 1:-1] + p[1:-1, :-2] + p[1:-1, 2:] - 4.0 * p[1:-1, 1:-1]
 
 
 def _apply_heatmap(norm_u8: np.ndarray, palette: str = "inferno") -> np.ndarray:
@@ -267,11 +336,10 @@ def analyze_image_rgb(rgb: np.ndarray) -> dict:
     vec, metrics, ela_heat, fft_heat = _extract_forensic_features_rgb(roi_128_rgb)
 
     resnet_prob = _predict_resnet_prob(roi_128_rgb)
-    forensic_clf = _load_forensic_gb()
-    forensic_prob = float(forensic_clf.predict_proba(vec.reshape(1, -1))[0, 1]) if forensic_clf is not None else None
+    forensic_prob = _predict_forensic_mlp_prob(vec)
 
     if resnet_prob is not None and forensic_prob is not None:
-        fake_prob = 0.65 * resnet_prob + 0.35 * forensic_prob
+        fake_prob = 0.72 * resnet_prob + 0.28 * forensic_prob
     elif resnet_prob is not None:
         fake_prob = resnet_prob
     elif forensic_prob is not None:

@@ -1,11 +1,14 @@
 # 🔍 DeepFakeDetect++ (`DeepFake-11`)
 
+[![Live App](https://img.shields.io/badge/Live%20Demo-Streamlit%20Cloud-e11d48?style=for-the-badge&logo=streamlit&logoColor=white)](https://deepfake-11-sqr.streamlit.app/)
 [![Python 3.9+](https://img.shields.io/badge/Python-3.9+-3776AB?style=for-the-badge&logo=python&logoColor=white)](https://www.python.org/)
-[![PyTorch](https://img.shields.io/badge/PyTorch-ResNet--18-EE4C2C?style=for-the-badge&logo=pytorch&logoColor=white)](https://pytorch.org/)
-[![Streamlit](https://img.shields.io/badge/Streamlit-Web%20App-e11d48?style=for-the-badge&logo=streamlit&logoColor=white)](https://streamlit.io/)
+[![ONNX](https://img.shields.io/badge/Inference-ONNX%20Runtime-2563eb?style=for-the-badge)](https://onnxruntime.ai/)
 [![FastAPI](https://img.shields.io/badge/FastAPI-Backend-059669?style=for-the-badge&logo=fastapi&logoColor=white)](https://fastapi.tiangolo.com/)
 
-DeepFakeDetect++ (**Team Quantumania**) is an end-to-end facial media authenticity system combining OpenCV Haar Cascade face localization, a fine-tuned **PyTorch ResNet-18** classifier, **Error Level Analysis (ELA) & 2D FFT spectral forensics**, multi-frame video timeline aggregation, and both an interactive **Streamlit web interface** (`app.py`) and a **FastAPI `/predict/` endpoint** (`main.py`).
+DeepFakeDetect++ (**Team Quantumania**) is an end-to-end facial media authenticity system combining **UltraFace ONNX** face localization, a fine-tuned **ResNet-18** classifier (`deepfake_resnet18.onnx`), **Error Level Analysis (ELA) & 2D FFT spectral forensics**, multi-frame video timeline aggregation, and both an interactive **Streamlit web interface** (`app.py`) and a **FastAPI `/predict/` endpoint** (`main.py`).
+
+> 🚀 **Live App:** [deepfake-11-sqr.streamlit.app](https://deepfake-11-sqr.streamlit.app/)  
+> 📦 **GitHub Repo:** [github.com/umashankar1735/DeepFake-11](https://github.com/umashankar1735/DeepFake-11)
 
 ---
 
@@ -25,8 +28,9 @@ DeepFake-11/
 ├── .streamlit/
 │   └── config.toml                   # Dark cyber UI theme
 ├── models/
-│   ├── deepfake_resnet18_fp16.pth    # Pre-trained Face-ROI ResNet-18 weights (21 MB)
-│   └── forensic_gb.joblib            # Spectral/ELA GradientBoosting classifier
+│   ├── ultraface_320.onnx            # Pure-ONNX face detector (1.2 MB)
+│   ├── deepfake_resnet18.onnx        # Quantized Face-ROI ResNet-18 weights (11 MB)
+│   └── forensic_mlp.json             # Portable Spectral/ELA forensic ensemble weights
 ├── extracted_frames/                 # 154 labeled DFDC frames (77 REAL / 77 FAKE)
 ├── app.py                            # Streamlit forensic scanner web UI
 ├── detector.py                       # Shared ResNet-18 + ELA/FFT + video engine
