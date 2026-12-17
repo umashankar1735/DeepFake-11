@@ -1,13 +1,18 @@
 from __future__ import annotations
 
+import io
 import os
 import tempfile
 from pathlib import Path
 
-import cv2
 import joblib
 import numpy as np
-from PIL import Image
+from PIL import Image, ImageDraw
+
+try:
+    import cv2
+except Exception:
+    cv2 = None
 
 BASE_DIR = Path(__file__).resolve().parent
 MODELS_DIR = BASE_DIR / "models"
@@ -15,12 +20,26 @@ FP16_RESNET_PATH = MODELS_DIR / "deepfake_resnet18_fp16.pth"
 ROOT_RESNET_PATH = BASE_DIR / "deepfake_model.pth"
 FORENSIC_GB_PATH = MODELS_DIR / "forensic_gb.joblib"
 
-_FACE_CASCADE = cv2.CascadeClassifier(
-    cv2.data.haarcascades + "haarcascade_frontalface_default.xml"
-)
-
 _RESNET_CACHE = None
 _FORENSIC_CACHE = None
+_FACE_CASCADE_CACHE = None
+_FACE_CASCADE_TRIED = False
+
+
+def _get_face_cascade():
+    global _FACE_CASCADE_CACHE, _FACE_CASCADE_TRIED
+    if _FACE_CASCADE_TRIED:
+        return _FACE_CASCADE_CACHE
+    _FACE_CASCADE_TRIED = True
+    try:
+        if cv2 is not None and hasattr(cv2, "CascadeClassifier") and hasattr(cv2, "data"):
+            xml_path = os.path.join(cv2.data.haarcascades, "haarcascade_frontalface_default.xml")
+            clf = cv2.CascadeClassifier(xml_path)
+            if not clf.empty():
+                _FACE_CASCADE_CACHE = clf
+    except Exception:
+        _FACE_CASCADE_CACHE = None
+    return _FACE_CASCADE_CACHE
 
 
 def _load_resnet():
@@ -82,37 +101,75 @@ def get_engine_status() -> dict:
     }
 
 
-def detect_largest_face(img_bgr: np.ndarray):
-    """Locate the primary face bounding box via Haar Cascade; fallback to center crop."""
-    h_img, w_img = img_bgr.shape[:2]
-    gray = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2GRAY)
-    faces = _FACE_CASCADE.detectMultiScale(gray, scaleFactor=1.1, minNeighbors=4, minSize=(40, 40))
+def detect_largest_face_rgb(rgb: np.ndarray):
+    """Locate the primary face bounding box via OpenCV Haar Cascade if available; fallback to portrait center crop."""
+    h_img, w_img = rgb.shape[:2]
+    annotated = rgb.copy()
+    cascade = _get_face_cascade()
+    faces = ()
 
-    annotated = img_bgr.copy()
+    if cascade is not None:
+        try:
+            gray = cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY)
+            faces = cascade.detectMultiScale(gray, scaleFactor=1.1, minNeighbors=4, minSize=(40, 40))
+        except Exception:
+            faces = ()
+
     if len(faces) > 0:
         x, y, w, h = max(faces, key=lambda b: int(b[2]) * int(b[3]))
         pad = int(0.18 * max(w, h))
         x0, y0 = max(0, x - pad), max(0, y - pad)
         x1, y1 = min(w_img, x + w + pad), min(h_img, y + h + pad)
-        roi = img_bgr[y0:y1, x0:x1]
-        cv2.rectangle(annotated, (x, y), (x + w, y + h), (16, 185, 129), max(2, w_img // 320))
+        roi = rgb[y0:y1, x0:x1]
+        pil_ann = Image.fromarray(annotated)
+        draw = ImageDraw.Draw(pil_ann)
+        draw.rectangle([int(x), int(y), int(x + w), int(y + h)], outline=(16, 185, 129), width=max(2, w_img // 320))
+        annotated = np.array(pil_ann)
         face_found = True
         bbox = (int(x), int(y), int(w), int(h))
     else:
         y0, y1 = h_img // 6, (5 * h_img) // 6
         x0, x1 = w_img // 6, (5 * w_img) // 6
-        roi = img_bgr[y0:y1, x0:x1]
+        roi = rgb[y0:y1, x0:x1]
         if roi.size == 0:
-            roi = img_bgr
+            roi = rgb
         face_found = False
         bbox = None
 
     return roi, bbox, face_found, annotated
 
 
-def _extract_forensic_features(roi_128: np.ndarray) -> tuple[np.ndarray, dict, np.ndarray, np.ndarray]:
-    rg = cv2.cvtColor(roi_128, cv2.COLOR_BGR2GRAY).astype(np.float32)
-    lap = cv2.Laplacian(rg, cv2.CV_32F)
+def _laplacian_np(gray: np.ndarray) -> np.ndarray:
+    p = np.pad(gray, 1, mode="edge")
+    return (
+        p[:-2, 1:-1] + p[2:, 1:-1] + p[1:-1, :-2] + p[1:-1, 2:] - 4.0 * p[1:-1, 1:-1]
+    )
+
+
+def _apply_heatmap(norm_u8: np.ndarray, palette: str = "inferno") -> np.ndarray:
+    t = norm_u8.astype(np.float32) / 255.0
+    if palette == "inferno":
+        r = np.clip(255.0 * np.power(t, 0.75) * 1.35, 0, 255)
+        g = np.clip(255.0 * np.power(np.maximum(0.0, t - 0.25), 1.2) * 1.3, 0, 255)
+        b = np.clip(255.0 * (0.45 * np.sin(t * np.pi) + 0.55 * np.power(t, 3.0)), 0, 255)
+    else:
+        r = np.clip(255.0 * np.power(t, 1.5), 0, 255)
+        g = np.clip(255.0 * np.power(t, 0.85), 0, 255)
+        b = np.clip(255.0 * (0.55 * (1.0 - t) + 0.35), 0, 255)
+    return np.stack([r, g, b], axis=-1).astype(np.uint8)
+
+
+def _extract_forensic_features_rgb(roi_128_rgb: np.ndarray) -> tuple[np.ndarray, dict, np.ndarray, np.ndarray]:
+    pil_roi = Image.fromarray(roi_128_rgb)
+    rg = np.array(pil_roi.convert("L"), dtype=np.float32)
+
+    if cv2 is not None and hasattr(cv2, "Laplacian") and hasattr(cv2, "CV_32F"):
+        try:
+            lap = cv2.Laplacian(rg, cv2.CV_32F)
+        except Exception:
+            lap = _laplacian_np(rg)
+    else:
+        lap = _laplacian_np(rg)
     inner = lap[24:104, 24:104]
 
     fft_mag = np.log1p(np.abs(np.fft.fftshift(np.fft.fft2(rg))))
@@ -120,10 +177,14 @@ def _extract_forensic_features(roi_128: np.ndarray) -> tuple[np.ndarray, dict, n
     dist = np.sqrt((xx - 64) ** 2 + (yy - 64) ** 2)
     bands = [float(fft_mag[(dist >= r0) & (dist < r1)].mean()) for r0, r1 in [(2, 10), (10, 24), (24, 44), (44, 64)]]
 
-    _, enc = cv2.imencode(".jpg", roi_128, [cv2.IMWRITE_JPEG_QUALITY, 85])
-    recomp = cv2.imdecode(enc, cv2.IMREAD_COLOR)
-    ela_diff = np.abs(roi_128.astype(np.float32) - recomp.astype(np.float32))
-    ycrcb = cv2.cvtColor(roi_128, cv2.COLOR_BGR2YCrCb).astype(np.float32)
+    buf = io.BytesIO()
+    pil_roi.save(buf, format="JPEG", quality=85)
+    buf.seek(0)
+    recomp_rgb = np.array(Image.open(buf).convert("RGB"), dtype=np.float32)
+    ela_diff = np.abs(roi_128_rgb.astype(np.float32) - recomp_rgb)
+
+    ycrcb = np.array(pil_roi.convert("YCbCr"), dtype=np.float32)
+    bgr_128 = roi_128_rgb[:, :, ::-1].astype(np.float32)
 
     vec = np.array([
         float(lap.var()),
@@ -131,18 +192,18 @@ def _extract_forensic_features(roi_128: np.ndarray) -> tuple[np.ndarray, dict, n
         float(np.abs(lap).mean()),
         float(ela_diff.mean()),
         float(ela_diff.std()),
-        float(ela_diff[:, :, 2].mean()),
+        float(ela_diff[:, :, 0].mean()),
         *bands,
-        *[float(ycrcb[:, :, c].std()) for c in range(3)],
-        *[float(roi_128[:, :, c].std()) for c in range(3)],
+        *[float(ycrcb[:, :, c].std()) for c in (0, 2, 1)],
+        *[float(bgr_128[:, :, c].std()) for c in range(3)],
     ], dtype=np.float32)
 
-    # Generate visual ELA & FFT maps (RGB uint8)
-    ela_vis = np.clip(ela_diff * 12.0, 0, 255).astype(np.uint8)
-    ela_heat = cv2.cvtColor(cv2.applyColorMap(cv2.cvtColor(ela_vis, cv2.COLOR_BGR2GRAY), cv2.COLORMAP_INFERNO), cv2.COLOR_BGR2RGB)
+    ela_gray = np.clip(ela_diff.mean(axis=2) * 12.0, 0, 255).astype(np.uint8)
+    ela_heat = _apply_heatmap(ela_gray, "inferno")
 
-    fft_norm = cv2.normalize(fft_mag, None, 0, 255, cv2.NORM_MINMAX).astype(np.uint8)
-    fft_heat = cv2.cvtColor(cv2.applyColorMap(fft_norm, cv2.COLORMAP_VIRIDIS), cv2.COLOR_BGR2RGB)
+    f_min, f_max = float(fft_mag.min()), float(fft_mag.max())
+    fft_norm = ((fft_mag - f_min) / max(1e-6, f_max - f_min) * 255.0).astype(np.uint8)
+    fft_heat = _apply_heatmap(fft_norm, "viridis")
 
     metrics = {
         "laplacian_var": round(float(lap.var()), 2),
@@ -152,14 +213,14 @@ def _extract_forensic_features(roi_128: np.ndarray) -> tuple[np.ndarray, dict, n
     return vec, metrics, ela_heat, fft_heat
 
 
-def _predict_resnet_prob(roi_128_bgr: np.ndarray) -> float | None:
+def _predict_resnet_prob(roi_128_rgb: np.ndarray) -> float | None:
     model = _load_resnet()
     if model is None:
         return None
     try:
         import torch
-        rgb = cv2.cvtColor(roi_128_bgr, cv2.COLOR_BGR2RGB)
-        arr = np.transpose(rgb.astype(np.float32) / 255.0, (2, 0, 1))
+
+        arr = np.transpose(roi_128_rgb.astype(np.float32) / 255.0, (2, 0, 1))
         tensor = torch.from_numpy(arr).unsqueeze(0)
         with torch.no_grad():
             logits = model(tensor)
@@ -169,12 +230,12 @@ def _predict_resnet_prob(roi_128_bgr: np.ndarray) -> float | None:
         return None
 
 
-def analyze_image_bgr(img_bgr: np.ndarray) -> dict:
-    roi, bbox, face_found, annotated_bgr = detect_largest_face(img_bgr)
-    roi_128 = cv2.resize(roi, (128, 128))
-    vec, metrics, ela_heat, fft_heat = _extract_forensic_features(roi_128)
+def analyze_image_rgb(rgb: np.ndarray) -> dict:
+    roi, bbox, face_found, annotated_rgb = detect_largest_face_rgb(rgb)
+    roi_128_rgb = np.array(Image.fromarray(roi).resize((128, 128)))
+    vec, metrics, ela_heat, fft_heat = _extract_forensic_features_rgb(roi_128_rgb)
 
-    resnet_prob = _predict_resnet_prob(roi_128)
+    resnet_prob = _predict_resnet_prob(roi_128_rgb)
     forensic_clf = _load_forensic_gb()
     forensic_prob = float(forensic_clf.predict_proba(vec.reshape(1, -1))[0, 1]) if forensic_clf is not None else None
 
@@ -185,7 +246,6 @@ def analyze_image_bgr(img_bgr: np.ndarray) -> dict:
     elif forensic_prob is not None:
         fake_prob = forensic_prob
     else:
-        # Pure signal heuristic fallback
         fake_prob = float(np.clip(0.5 + (metrics["ela_mean"] - 3.0) * 0.05, 0.05, 0.95))
 
     suspicion = int(np.clip(round(fake_prob * 100), 1, 99))
@@ -202,20 +262,22 @@ def analyze_image_bgr(img_bgr: np.ndarray) -> dict:
         "face_detected": face_found,
         "bbox": bbox,
         "metrics": metrics,
-        "annotated_rgb": cv2.cvtColor(annotated_bgr, cv2.COLOR_BGR2RGB),
-        "face_rgb": cv2.cvtColor(roi_128, cv2.COLOR_BGR2RGB),
+        "annotated_rgb": annotated_rgb,
+        "face_rgb": roi_128_rgb,
         "ela_rgb": ela_heat,
         "fft_rgb": fft_heat,
     }
 
 
 def analyze_image_bytes(image_bytes: bytes) -> dict:
-    pil_img = Image.open(image_bytes if hasattr(image_bytes, "read") else __import__("io").BytesIO(image_bytes)).convert("RGB")
-    bgr = cv2.cvtColor(np.array(pil_img), cv2.COLOR_RGB2BGR)
-    return analyze_image_bgr(bgr)
+    pil_img = Image.open(image_bytes if hasattr(image_bytes, "read") else io.BytesIO(image_bytes)).convert("RGB")
+    return analyze_image_rgb(np.array(pil_img))
 
 
 def analyze_video_bytes(video_bytes: bytes, suffix: str = ".mp4", max_frames: int = 12) -> dict:
+    if cv2 is None or not hasattr(cv2, "VideoCapture"):
+        return {"error": "OpenCV VideoCapture is unavailable in this environment."}
+
     tmp_path = None
     try:
         with tempfile.NamedTemporaryFile(delete=False, suffix=suffix or ".mp4") as tmp:
@@ -237,7 +299,8 @@ def analyze_video_bytes(video_bytes: bytes, suffix: str = ".mp4", max_frames: in
             ok, frame = cap.read()
             if not ok or frame is None:
                 continue
-            res = analyze_image_bgr(frame)
+            rgb = frame[:, :, ::-1].copy()
+            res = analyze_image_rgb(rgb)
             res["frame_index"] = idx
             res["timestamp_sec"] = round(idx / max(fps, 1.0), 2)
             frame_results.append(res)
