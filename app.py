@@ -138,6 +138,10 @@ def _inject_styles():
             border: 1px solid rgba(16, 185, 129, 0.48);
             background: linear-gradient(135deg, rgba(16, 185, 129, 0.16) 0%, rgba(17, 24, 39, 0.95) 100%);
         }
+        .df-verdict-warn {
+            border: 1px solid rgba(245, 158, 11, 0.48);
+            background: linear-gradient(135deg, rgba(245, 158, 11, 0.16) 0%, rgba(17, 24, 39, 0.95) 100%);
+        }
         .df-v-title { font-size: 1.5rem; font-weight: 800; letter-spacing: 0.02em; margin: 0; }
         .df-v-sub { font-size: 0.85rem; color: #cbd5e1; margin-top: 4px; }
         .df-v-nums { display: flex; gap: 14px; flex-wrap: wrap; }
@@ -224,9 +228,12 @@ def _render_workflow_cards():
 
 
 def _render_verdict_banner(label, suspicion, confidence, subtitle_text, elapsed_ms):
-    cls = "df-verdict-fake" if label == "FAKE" else "df-verdict-real"
-    color = "#fb7185" if label == "FAKE" else "#34d399"
-    icon = "🚨" if label == "FAKE" else "✅"
+    if label == "FAKE":
+        cls, color, icon = "df-verdict-fake", "#fb7185", "🚨"
+    elif label == "REAL":
+        cls, color, icon = "df-verdict-real", "#34d399", "✅"
+    else:
+        cls, color, icon = "df-verdict-warn", "#fbbf24", "⚠️"
     st.markdown(
         (
             f'<div class="df-verdict-box {cls}">'
@@ -376,9 +383,9 @@ if report:
     else:
         is_vid = report.get("media_type") == "video"
         sub_txt = (
-            f"Aggregated across {report['frames_analyzed']} sampled frames ({report['fake_frame_votes']} FAKE / {report['real_frame_votes']} REAL votes)"
+            f"Aggregated across {report.get('localized_frames', report['frames_analyzed'])}/{report['frames_analyzed']} face-localized frames ({report['fake_frame_votes']} FAKE / {report['real_frame_votes']} REAL votes)"
             if is_vid
-            else f"Primary Face {'Localized' if report['face_detected'] else 'Center-Cropped'} · Ensemble Authenticity Check"
+            else f"Primary Face {'Localized' if report['face_detected'] else 'Upper-Portrait Cropped'} · Ensemble Authenticity Check"
         )
         _render_verdict_banner(
             report["label"],

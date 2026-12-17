@@ -22,6 +22,9 @@ FP16_RESNET_PATH = MODELS_DIR / "deepfake_resnet18_fp16.pth"
 ROOT_RESNET_PATH = BASE_DIR / "deepfake_model.pth"
 FORENSIC_MLP_PATH = MODELS_DIR / "forensic_mlp.json"
 
+FAKE_THRESHOLD = 0.58
+REAL_THRESHOLD = 0.45
+
 _ULTRAFACE_CACHE = None
 _ONNX_CACHE = None
 _RESNET_CACHE = None
@@ -136,7 +139,6 @@ def _predict_forensic_mlp_prob(vec: np.ndarray) -> float | None:
         x = x @ w + b
         if i < len(m["coefs"]) - 1:
             x = np.maximum(0.0, x)
-    # Final layer outputs single logit (binary MLPClassifier in scikit-learn)
     logit = float(x.ravel()[0])
     return float(1.0 / (1.0 + np.exp(-np.clip(logit, -30.0, 30.0))))
 
@@ -161,49 +163,81 @@ def get_engine_status() -> dict:
     }
 
 
+def _scan_ultraface_region(uf, region_pil: Image.Image, offset_x: int, offset_y: int, full_w: int, full_h: int, min_score: float = 0.72):
+    rw, rh = region_pil.size
+    resized = region_pil.resize((320, 240))
+    arr = (np.array(resized, dtype=np.float32) - 127.0) / 128.0
+    inp = np.transpose(arr, (2, 0, 1))[None, ...]
+    scores, boxes = uf.run(None, {uf.get_inputs()[0].name: inp})
+    face_scores = scores[0, :, 1]
+
+    candidates = []
+    top_indices = np.argsort(face_scores)[::-1][:15]
+    for idx in top_indices:
+        sc = float(face_scores[idx])
+        if sc < min_score:
+            break
+        nx1, ny1, nx2, ny2 = boxes[0, idx]
+        x1 = max(0, int(offset_x + nx1 * rw))
+        y1 = max(0, int(offset_y + ny1 * rh))
+        x2 = min(full_w, int(offset_x + nx2 * rw))
+        y2 = min(full_h, int(offset_y + ny2 * rh))
+        bw, bh = x2 - x1, y2 - y1
+        if bw < 20 or bh < 24:
+            continue
+        aspect = bw / float(bh)
+        # Reject wide horizontal torso/chest skin patches
+        if not (0.48 <= aspect <= 1.25):
+            continue
+        center_y_norm = (y1 + y2) / (2.0 * max(1, full_h))
+        # Favor confident facial boxes in the upper/mid portrait zone
+        rank_score = sc * (1.0 - 0.25 * max(0.0, center_y_norm - 0.35))
+        candidates.append((rank_score, sc, (x1, y1, bw, bh)))
+    return candidates
+
+
 def detect_largest_face_rgb(rgb: np.ndarray):
-    """Locate the primary face via pure-ONNX UltraFace (cloud-safe) with Haar Cascade & portrait-crop fallbacks."""
+    """Locate the primary face using multi-scale UltraFace ONNX (full frame + upper zoom) to avoid torso false positives."""
     h_img, w_img = rgb.shape[:2]
     annotated = rgb.copy()
     bbox = None
     face_found = False
     roi = None
 
-    # 1. Pure-ONNX UltraFace (zero OpenCV C-extension dependency)
     uf = _load_ultraface()
     if uf is not None:
         try:
-            resized = Image.fromarray(rgb).resize((320, 240))
-            arr = (np.array(resized, dtype=np.float32) - 127.0) / 128.0
-            inp = np.transpose(arr, (2, 0, 1))[None, ...]
-            scores, boxes = uf.run(None, {uf.get_inputs()[0].name: inp})
-            face_scores = scores[0, :, 1]
-            best_i = int(np.argmax(face_scores))
-            if float(face_scores[best_i]) >= 0.60:
-                nx1, ny1, nx2, ny2 = boxes[0, best_i]
-                x = max(0, int(nx1 * w_img))
-                y = max(0, int(ny1 * h_img))
-                x2 = min(w_img, int(nx2 * w_img))
-                y2 = min(h_img, int(ny2 * h_img))
-                w, h = max(1, x2 - x), max(1, y2 - y)
+            pil_full = Image.fromarray(rgb)
+            cands = _scan_ultraface_region(uf, pil_full, 0, 0, w_img, h_img, min_score=0.72)
+
+            # Second pass: upper-center portrait zoom for distant standing subjects
+            zx0, zy0 = int(0.15 * w_img), 0
+            zx1, zy1 = int(0.85 * w_img), int(0.62 * h_img)
+            if zx1 - zx0 >= 64 and zy1 - zy0 >= 64:
+                zoom_pil = pil_full.crop((zx0, zy0, zx1, zy1))
+                cands.extend(_scan_ultraface_region(uf, zoom_pil, zx0, zy0, w_img, h_img, min_score=0.72))
+
+            if cands:
+                _, _, best_box = max(cands, key=lambda c: c[0])
+                x, y, w, h = best_box
                 pad = int(0.16 * max(w, h))
                 x0, y0 = max(0, x - pad), max(0, y - pad)
-                x1, y1 = min(w_img, x2 + pad), min(h_img, y2 + pad)
+                x1, y1 = min(w_img, x + w + pad), min(h_img, y + h + pad)
                 roi = rgb[y0:y1, x0:x1]
                 bbox = (x, y, w, h)
                 face_found = True
         except Exception:
             roi = None
 
-    # 2. Secondary fallback: OpenCV Haar Cascade if available
     if roi is None:
         cascade = _get_face_cascade()
         if cascade is not None:
             try:
                 gray = cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY)
-                faces = cascade.detectMultiScale(gray, scaleFactor=1.1, minNeighbors=3, minSize=(28, 28))
-                if len(faces) > 0:
-                    x, y, w, h = max(faces, key=lambda b: int(b[2]) * int(b[3]))
+                faces = cascade.detectMultiScale(gray, scaleFactor=1.1, minNeighbors=4, minSize=(30, 30))
+                valid = [b for b in faces if 0.5 <= (b[2] / float(max(1, b[3]))) <= 1.3]
+                if valid:
+                    x, y, w, h = max(valid, key=lambda b: int(b[2]) * int(b[3]))
                     pad = int(0.18 * max(w, h))
                     x0, y0 = max(0, x - pad), max(0, y - pad)
                     x1, y1 = min(w_img, x + w + pad), min(h_img, y + h + pad)
@@ -220,8 +254,8 @@ def detect_largest_face_rgb(rgb: np.ndarray):
         draw.rectangle([x, y, x + w, y + h], outline=(16, 185, 129), width=max(2, w_img // 320))
         annotated = np.array(pil_ann)
     else:
-        y0, y1 = h_img // 10, (7 * h_img) // 10
-        x0, x1 = w_img // 5, (4 * w_img) // 5
+        y0, y1 = int(0.05 * h_img), int(0.55 * h_img)
+        x0, x1 = int(0.22 * w_img), int(0.78 * w_img)
         roi = rgb[y0:y1, x0:x1]
         if roi.size == 0:
             roi = rgb
@@ -330,6 +364,26 @@ def _predict_resnet_prob(roi_128_rgb: np.ndarray) -> float | None:
     return None
 
 
+def _classify_probability(fake_prob: float, face_found: bool) -> tuple[str, float]:
+    # Never issue a hard FAKE verdict without confident facial localization & clear manipulation score
+    if not face_found and fake_prob < 0.72:
+        verdict = "REAL" if fake_prob < 0.52 else "INCONCLUSIVE"
+    elif fake_prob >= FAKE_THRESHOLD:
+        verdict = "FAKE"
+    elif fake_prob < REAL_THRESHOLD:
+        verdict = "REAL"
+    else:
+        verdict = "INCONCLUSIVE"
+
+    if verdict == "FAKE":
+        conf = fake_prob * 100.0
+    elif verdict == "REAL":
+        conf = (1.0 - fake_prob) * 100.0
+    else:
+        conf = max(fake_prob, 1.0 - fake_prob) * 100.0
+    return verdict, round(conf, 2)
+
+
 def analyze_image_rgb(rgb: np.ndarray) -> dict:
     roi, bbox, face_found, annotated_rgb = detect_largest_face_rgb(rgb)
     roi_128_rgb = np.array(Image.fromarray(roi).resize((128, 128)))
@@ -339,7 +393,7 @@ def analyze_image_rgb(rgb: np.ndarray) -> dict:
     forensic_prob = _predict_forensic_mlp_prob(vec)
 
     if resnet_prob is not None and forensic_prob is not None:
-        fake_prob = 0.72 * resnet_prob + 0.28 * forensic_prob
+        fake_prob = 0.82 * resnet_prob + 0.18 * forensic_prob
     elif resnet_prob is not None:
         fake_prob = resnet_prob
     elif forensic_prob is not None:
@@ -348,8 +402,7 @@ def analyze_image_rgb(rgb: np.ndarray) -> dict:
         fake_prob = float(np.clip(0.5 + (metrics["ela_mean"] - 3.0) * 0.05, 0.05, 0.95))
 
     suspicion = int(np.clip(round(fake_prob * 100), 1, 99))
-    label = "FAKE" if fake_prob >= 0.5 else "REAL"
-    confidence = round(max(fake_prob, 1.0 - fake_prob) * 100.0, 2)
+    label, confidence = _classify_probability(fake_prob, face_found)
 
     return {
         "label": label,
@@ -411,19 +464,23 @@ def analyze_video_bytes(video_bytes: bytes, suffix: str = ".mp4", max_frames: in
     if not frame_results:
         return {"error": "Could not decode readable video frames from this file."}
 
-    avg_fake = float(np.mean([r["fake_probability"] for r in frame_results]))
-    fake_votes = sum(1 for r in frame_results if r["label"] == "FAKE")
-    real_votes = len(frame_results) - fake_votes
-    verdict = "FAKE" if (avg_fake >= 50.0 or fake_votes > real_votes) else "REAL"
-    confidence = round(avg_fake if verdict == "FAKE" else (100.0 - avg_fake), 2)
-    suspicion = int(np.clip(round(avg_fake), 1, 99))
+    localized = [r for r in frame_results if r["face_detected"]]
+    eval_pool = localized if localized else frame_results
+    has_localized = len(localized) > 0
 
-    peak_frame = max(frame_results, key=lambda r: r["suspicion_score"])
+    avg_fake = float(np.mean([r["fake_probability"] for r in eval_pool])) / 100.0
+    fake_votes = sum(1 for r in eval_pool if r["label"] == "FAKE")
+    real_votes = sum(1 for r in eval_pool if r["label"] == "REAL")
+    verdict, confidence = _classify_probability(avg_fake, has_localized)
+    suspicion = int(np.clip(round(avg_fake * 100.0), 1, 99))
+
+    peak_frame = max(eval_pool, key=lambda r: r["suspicion_score"])
     return {
         "label": verdict,
         "confidence": confidence,
         "suspicion_score": suspicion,
         "frames_analyzed": len(frame_results),
+        "localized_frames": len(localized),
         "fake_frame_votes": fake_votes,
         "real_frame_votes": real_votes,
         "frame_timeline": [
