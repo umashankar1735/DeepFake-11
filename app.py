@@ -17,7 +17,7 @@ from detector import (
 
 st.set_page_config(
     page_title="DeepFakeDetect++ — Forensic Media Authenticity",
-    page_icon="🔍",
+    page_icon="🛡️",
     layout="wide",
 )
 
@@ -177,7 +177,7 @@ def _render_header(engine_info, sample_count):
         (
             '<div class="df-header">'
             '<div class="df-brand">'
-            '<div class="df-logo">🔍</div>'
+            '<div class="df-logo">🛡️</div>'
             '<div>'
             '<div class="df-title-row">'
             '<div class="df-title">DEEP FAKE DETECT++</div>'

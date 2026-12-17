@@ -1,4 +1,4 @@
-# 🔍 DeepFakeDetect++ (`DeepFake-11`)
+# 🛡️ DeepFakeDetect++ (`DeepFake-11`)
 
 [![Live App](https://img.shields.io/badge/Live%20Demo-Streamlit%20Cloud-e11d48?style=for-the-badge&logo=streamlit&logoColor=white)](https://deepfake-11-sqr.streamlit.app/)
 [![Python 3.9+](https://img.shields.io/badge/Python-3.9+-3776AB?style=for-the-badge&logo=python&logoColor=white)](https://www.python.org/)
