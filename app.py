@@ -394,6 +394,10 @@ if report:
             sub_txt,
             report.get("elapsed_ms", 0.0),
         )
+        if report["label"] == "INCONCLUSIVE":
+            st.caption(
+                "⚠️ Low lighting, wide-shot face distance, or heavy compression reduces forensic certainty — try a closer, well-lit clip for a definitive REAL/FAKE call."
+            )
 
         if info.get("ground_truth") and reveal_truth:
             gt = info["ground_truth"]
