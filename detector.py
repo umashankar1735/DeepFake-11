@@ -31,6 +31,8 @@ _RESNET_CACHE = None
 _FORENSIC_MLP_CACHE = None
 _FACE_CASCADE_CACHE = None
 _FACE_CASCADE_TRIED = False
+_EYE_CASCADE_CACHE = None
+_EYE_CASCADE_TRIED = False
 
 
 def _ort_session(path: Path):
@@ -163,7 +165,56 @@ def get_engine_status() -> dict:
     }
 
 
-def _scan_ultraface_region(uf, region_pil: Image.Image, offset_x: int, offset_y: int, full_w: int, full_h: int, min_score: float = 0.76):
+def _get_eye_cascade():
+    global _EYE_CASCADE_CACHE, _EYE_CASCADE_TRIED
+    if _EYE_CASCADE_TRIED:
+        return _EYE_CASCADE_CACHE
+    _EYE_CASCADE_TRIED = True
+    try:
+        if cv2 is not None and hasattr(cv2, "CascadeClassifier") and hasattr(cv2, "data"):
+            xml_path = os.path.join(cv2.data.haarcascades, "haarcascade_eye.xml")
+            clf = cv2.CascadeClassifier(xml_path)
+            if not clf.empty():
+                _EYE_CASCADE_CACHE = clf
+    except Exception:
+        _EYE_CASCADE_CACHE = None
+    return _EYE_CASCADE_CACHE
+
+
+def _has_facial_features(roi_rgb: np.ndarray) -> bool:
+    """Verify crop looks like a real face (eyes/features) rather than a bare torso or wall."""
+    if roi_rgb is None or roi_rgb.size == 0:
+        return False
+    eye_cas = _get_eye_cascade()
+    face_cas = _get_face_cascade()
+    if cv2 is not None and (eye_cas is not None or face_cas is not None):
+        try:
+            gray = cv2.cvtColor(roi_rgb, cv2.COLOR_RGB2GRAY)
+            # Upscale tiny crops before Haar check
+            if min(gray.shape[:2]) < 96:
+                gray = cv2.resize(gray, (128, 128))
+            if eye_cas is not None:
+                upper = gray[: int(0.65 * gray.shape[0]), :]
+                eyes = eye_cas.detectMultiScale(upper, scaleFactor=1.1, minNeighbors=2, minSize=(10, 10))
+                if len(eyes) >= 1:
+                    return True
+            if face_cas is not None:
+                faces = face_cas.detectMultiScale(gray, scaleFactor=1.1, minNeighbors=3, minSize=(28, 28))
+                if len(faces) >= 1:
+                    return True
+            # If Haar explicitly loaded and found neither face nor eyes in a large crop (>90px), likely non-face torso
+            if min(roi_rgb.shape[:2]) >= 90:
+                return False
+        except Exception:
+            pass
+    # Pure-NumPy fallback check: real faces have noticeably stronger edge/contrast in upper-middle eye zone (20%-55%) than lower edge
+    gray_f = np.array(Image.fromarray(roi_rgb).resize((64, 64)).convert("L"), dtype=np.float32)
+    eye_band = gray_f[14:36, 12:52]
+    top_band = gray_f[2:12, 16:48]
+    return float(eye_band.std()) >= max(5.5, 0.7 * float(top_band.std()))
+
+
+def _scan_ultraface_region(uf, region_pil: Image.Image, offset_x: int, offset_y: int, full_w: int, full_h: int, min_score: float = 0.74):
     rw, rh = region_pil.size
     resized = region_pil.resize((320, 240))
     arr = (np.array(resized, dtype=np.float32) - 127.0) / 128.0
@@ -172,7 +223,7 @@ def _scan_ultraface_region(uf, region_pil: Image.Image, offset_x: int, offset_y:
     face_scores = scores[0, :, 1]
 
     candidates = []
-    top_indices = np.argsort(face_scores)[::-1][:15]
+    top_indices = np.argsort(face_scores)[::-1][:18]
     for idx in top_indices:
         sc = float(face_scores[idx])
         if sc < min_score:
@@ -183,22 +234,21 @@ def _scan_ultraface_region(uf, region_pil: Image.Image, offset_x: int, offset_y:
         x2 = min(full_w, int(offset_x + nx2 * rw))
         y2 = min(full_h, int(offset_y + ny2 * rh))
         bw, bh = x2 - x1, y2 - y1
-        if bw < 20 or bh < 24:
+        if bw < 18 or bh < 22:
             continue
         aspect = bw / float(bh)
-        # Reject wide horizontal torso/chest skin patches
         if not (0.52 <= aspect <= 1.18):
             continue
         center_y_norm = (y1 + y2) / (2.0 * max(1, full_h))
         if center_y_norm > 0.56 and sc < 0.88:
             continue
-        rank_score = sc * (1.0 - 0.28 * max(0.0, center_y_norm - 0.30))
-        candidates.append((rank_score, sc, (x1, y1, bw, bh)))
+        center_x_norm = (x1 + x2) / (2.0 * max(1, full_w))
+        candidates.append((sc, center_x_norm, center_y_norm, (x1, y1, bw, bh)))
     return candidates
 
 
 def detect_largest_face_rgb(rgb: np.ndarray):
-    """Locate the primary face using multi-scale UltraFace ONNX (full frame + upper zoom) to avoid torso false positives."""
+    """Locate the primary human face via multi-scale UltraFace (including upper-head zoom) and reject torso/chest false positives."""
     h_img, w_img = rgb.shape[:2]
     annotated = rgb.copy()
     bbox = None
@@ -209,24 +259,48 @@ def detect_largest_face_rgb(rgb: np.ndarray):
     if uf is not None:
         try:
             pil_full = Image.fromarray(rgb)
-            cands = _scan_ultraface_region(uf, pil_full, 0, 0, w_img, h_img, min_score=0.76)
+            cands = _scan_ultraface_region(uf, pil_full, 0, 0, w_img, h_img, min_score=0.74)
 
-            # Second pass: upper-center portrait zoom for distant standing subjects
+            # Upper-portrait zoom for medium shots
             zx0, zy0 = int(0.18 * w_img), 0
-            zx1, zy1 = int(0.82 * w_img), int(0.58 * h_img)
+            zx1, zy1 = int(0.82 * w_img), int(0.55 * h_img)
             if zx1 - zx0 >= 64 and zy1 - zy0 >= 64:
-                zoom_pil = pil_full.crop((zx0, zy0, zx1, zy1))
-                cands.extend(_scan_ultraface_region(uf, zoom_pil, zx0, zy0, w_img, h_img, min_score=0.76))
+                cands.extend(_scan_ultraface_region(uf, pil_full.crop((zx0, zy0, zx1, zy1)), zx0, zy0, w_img, h_img, min_score=0.72))
+
+            # High-zoom top-head scan for distant full-body standing shots (finds tiny head above chest)
+            hx0, hy0 = int(0.28 * w_img), int(0.02 * h_img)
+            hx1, hy1 = int(0.72 * w_img), int(0.38 * h_img)
+            if hx1 - hx0 >= 48 and hy1 - hy0 >= 48:
+                cands.extend(_scan_ultraface_region(uf, pil_full.crop((hx0, hy0, hx1, hy1)), hx0, hy0, w_img, h_img, min_score=0.65))
 
             if cands:
-                _, _, best_box = max(cands, key=lambda c: c[0])
-                x, y, w, h = best_box
-                pad = int(0.16 * max(w, h))
-                x0, y0 = max(0, x - pad), max(0, y - pad)
-                x1, y1 = min(w_img, x + w + pad), min(h_img, y + h + pad)
-                roi = rgb[y0:y1, x0:x1]
-                bbox = (x, y, w, h)
-                face_found = True
+                # Filter out torso boxes sitting directly below a detected head candidate
+                valid_cands = []
+                for sc, cx, cy, box in cands:
+                    has_head_above = any(
+                        other_cy + 0.08 < cy and abs(other_cx - cx) < 0.14 and other_sc >= 0.65
+                        for other_sc, other_cx, other_cy, _ in cands
+                    )
+                    if has_head_above:
+                        continue
+                    x, y, w, h = box
+                    pad = int(0.14 * max(w, h))
+                    crop = rgb[max(0, y - pad) : min(h_img, y + h + pad), max(0, x - pad) : min(w_img, x + w + pad)]
+                    # Verify candidate looks like a face (not bare chest) if Haar or structural check is conclusive
+                    if cy > 0.28 and not _has_facial_features(crop):
+                        continue
+                    rank = sc * (1.0 - 0.30 * max(0.0, cy - 0.25))
+                    valid_cands.append((rank, box))
+
+                if valid_cands:
+                    _, best_box = max(valid_cands, key=lambda c: c[0])
+                    x, y, w, h = best_box
+                    pad = int(0.16 * max(w, h))
+                    x0, y0 = max(0, x - pad), max(0, y - pad)
+                    x1, y1 = min(w_img, x + w + pad), min(h_img, y + h + pad)
+                    roi = rgb[y0:y1, x0:x1]
+                    bbox = (x, y, w, h)
+                    face_found = True
         except Exception:
             roi = None
 
@@ -373,11 +447,11 @@ def _predict_resnet_prob(roi_128_rgb: np.ndarray) -> float | None:
 
 
 def _classify_probability(fake_prob: float, face_found: bool, min_face_dim: int = 128) -> tuple[str, float]:
-    # Low-resolution distant faces (<48 px) or unlocalized crops lack fine tampering artifacts
-    if not face_found or min_face_dim < 48:
-        if fake_prob >= 0.78:
+    # Distant wide-shot faces (<68 px native) or unlocalized crops lose fine tampering artifacts
+    if not face_found or min_face_dim < 68:
+        if fake_prob >= 0.80:
             verdict = "FAKE"
-        elif fake_prob < 0.56:
+        elif fake_prob < 0.58:
             verdict = "REAL"
         else:
             verdict = "INCONCLUSIVE"
@@ -399,12 +473,13 @@ def _classify_probability(fake_prob: float, face_found: bool, min_face_dim: int 
 
 def analyze_image_rgb(rgb: np.ndarray) -> dict:
     roi, bbox, face_found, annotated_rgb = detect_largest_face_rgb(rgb)
+    raw_face_px = min(bbox[2], bbox[3]) if bbox is not None else min(roi.shape[0], roi.shape[1])
     min_dim = min(roi.shape[0], roi.shape[1]) if roi.size else 0
     roi_128_rgb = np.array(Image.fromarray(roi).resize((128, 128)))
     vec, metrics, ela_heat, fft_heat = _extract_forensic_features_rgb(roi_128_rgb)
 
     resnet_prob = _predict_resnet_prob(roi_128_rgb)
-    forensic_prob = _predict_forensic_mlp_prob(vec)
+    forensic_prob = _predict_forensic_mlp_prob(vec) if (face_found and raw_face_px >= 68) else None
 
     if resnet_prob is not None and forensic_prob is not None:
         fake_prob = 0.85 * resnet_prob + 0.15 * forensic_prob
@@ -416,7 +491,7 @@ def analyze_image_rgb(rgb: np.ndarray) -> dict:
         fake_prob = float(np.clip(0.5 + (metrics["ela_mean"] - 3.0) * 0.05, 0.05, 0.95))
 
     suspicion = int(np.clip(round(fake_prob * 100), 1, 99))
-    label, confidence = _classify_probability(fake_prob, face_found, min_face_dim=min_dim)
+    label, confidence = _classify_probability(fake_prob, face_found, min_face_dim=raw_face_px)
 
     return {
         "label": label,
@@ -426,7 +501,7 @@ def analyze_image_rgb(rgb: np.ndarray) -> dict:
         "resnet_fake_prob": round(resnet_prob * 100.0, 2) if resnet_prob is not None else None,
         "forensic_fake_prob": round(forensic_prob * 100.0, 2) if forensic_prob is not None else None,
         "face_detected": face_found,
-        "min_face_dim": int(min_dim),
+        "min_face_dim": int(raw_face_px),
         "bbox": bbox,
         "metrics": metrics,
         "annotated_rgb": annotated_rgb,
