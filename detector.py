@@ -16,10 +16,12 @@ except Exception:
 
 BASE_DIR = Path(__file__).resolve().parent
 MODELS_DIR = BASE_DIR / "models"
+ONNX_RESNET_PATH = MODELS_DIR / "deepfake_resnet18.onnx"
 FP16_RESNET_PATH = MODELS_DIR / "deepfake_resnet18_fp16.pth"
 ROOT_RESNET_PATH = BASE_DIR / "deepfake_model.pth"
 FORENSIC_GB_PATH = MODELS_DIR / "forensic_gb.joblib"
 
+_ONNX_CACHE = None
 _RESNET_CACHE = None
 _FORENSIC_CACHE = None
 _FACE_CASCADE_CACHE = None
@@ -40,6 +42,23 @@ def _get_face_cascade():
     except Exception:
         _FACE_CASCADE_CACHE = None
     return _FACE_CASCADE_CACHE
+
+
+def _load_onnx_resnet():
+    global _ONNX_CACHE
+    if _ONNX_CACHE is not None:
+        return _ONNX_CACHE
+    if not ONNX_RESNET_PATH.exists():
+        return None
+    try:
+        import onnxruntime as ort
+
+        _ONNX_CACHE = ort.InferenceSession(
+            str(ONNX_RESNET_PATH), providers=["CPUExecutionProvider"]
+        )
+        return _ONNX_CACHE
+    except Exception:
+        return None
 
 
 def _load_resnet():
@@ -84,12 +103,12 @@ def _load_forensic_gb():
 
 
 def get_engine_status() -> dict:
-    resnet_ok = _load_resnet() is not None
+    resnet_ok = (_load_onnx_resnet() is not None) or (_load_resnet() is not None)
     forensic_ok = _load_forensic_gb() is not None
     if resnet_ok and forensic_ok:
-        label = "ResNet-18 + Forensic Spectral/ELA Ensemble"
+        label = "ResNet-18 (ONNX) + Forensic Spectral/ELA Ensemble"
     elif resnet_ok:
-        label = "ResNet-18 Deep Classifier"
+        label = "ResNet-18 Deep Classifier (ONNX)"
     elif forensic_ok:
         label = "Forensic Spectral/ELA Classifier"
     else:
@@ -214,20 +233,32 @@ def _extract_forensic_features_rgb(roi_128_rgb: np.ndarray) -> tuple[np.ndarray,
 
 
 def _predict_resnet_prob(roi_128_rgb: np.ndarray) -> float | None:
-    model = _load_resnet()
-    if model is None:
-        return None
-    try:
-        import torch
+    arr = np.transpose(roi_128_rgb.astype(np.float32) / 255.0, (2, 0, 1))[None, ...]
 
-        arr = np.transpose(roi_128_rgb.astype(np.float32) / 255.0, (2, 0, 1))
-        tensor = torch.from_numpy(arr).unsqueeze(0)
-        with torch.no_grad():
-            logits = model(tensor)
-            probs = torch.softmax(logits, dim=1)[0]
-            return float(probs[1].item())
-    except Exception:
-        return None
+    sess = _load_onnx_resnet()
+    if sess is not None:
+        try:
+            logits = sess.run(["logits"], {"input": arr})[0]
+            shifted = logits - np.max(logits, axis=1, keepdims=True)
+            exp = np.exp(shifted)
+            probs = (exp / exp.sum(axis=1, keepdims=True))[0]
+            return float(probs[1])
+        except Exception:
+            pass
+
+    model = _load_resnet()
+    if model is not None:
+        try:
+            import torch
+
+            tensor = torch.from_numpy(arr)
+            with torch.no_grad():
+                logits = model(tensor)
+                probs = torch.softmax(logits, dim=1)[0]
+                return float(probs[1].item())
+        except Exception:
+            pass
+    return None
 
 
 def analyze_image_rgb(rgb: np.ndarray) -> dict:
