@@ -227,19 +227,25 @@ def _render_workflow_cards():
     )
 
 
-def _render_verdict_banner(label, suspicion, confidence, subtitle_text, elapsed_ms):
+def _render_verdict_banner(label, suspicion, confidence, subtitle_text, elapsed_ms, reason_note=""):
     if label == "FAKE":
         cls, color, icon = "df-verdict-fake", "#fb7185", "🚨"
     elif label == "REAL":
         cls, color, icon = "df-verdict-real", "#34d399", "✅"
     else:
         cls, color, icon = "df-verdict-warn", "#fbbf24", "⚠️"
+    note_html = (
+        f'<div class="df-v-sub" style="margin-top:6px;color:#fde68a;">{_e(reason_note)}</div>'
+        if reason_note
+        else ""
+    )
     st.markdown(
         (
             f'<div class="df-verdict-box {cls}">'
             '<div>'
             f'<div class="df-v-title" style="color:{color};">{icon} Prediction: {_e(label)}</div>'
             f'<div class="df-v-sub">{_e(subtitle_text)} · Analyzed in {elapsed_ms:.0f} ms</div>'
+            f'{note_html}'
             '</div>'
             '<div class="df-v-nums">'
             '<div class="df-metric-chip"><div class="df-m-k">Suspicion Rating</div>'
@@ -387,17 +393,27 @@ if report:
             if is_vid
             else f"Primary Face {'Localized' if report['face_detected'] else 'Upper-Portrait Cropped'} · Ensemble Authenticity Check"
         )
+        display_frame = report["peak_frame"] if is_vid else report
+        reason_note = ""
+        if report["label"] == "INCONCLUSIVE":
+            reasons = []
+            if not display_frame.get("face_detected"):
+                reasons.append("no confident frontal face lock")
+            if display_frame.get("raw_luma", 110.0) < 65.0:
+                reasons.append("dark/low-light exposure")
+            if display_frame.get("face_ratio", 0.15) < 0.06 or display_frame.get("min_face_dim", 128) < 68:
+                reasons.append("distant/small face region")
+            why = ", ".join(reasons) if reasons else "borderline model score"
+            reason_note = f"Uncertain call ({why}) — test a closer, well-lit clip for a definitive REAL/FAKE verdict."
+
         _render_verdict_banner(
             report["label"],
             report["suspicion_score"],
             report["confidence"],
             sub_txt,
             report.get("elapsed_ms", 0.0),
+            reason_note=reason_note,
         )
-        if report["label"] == "INCONCLUSIVE":
-            st.caption(
-                "⚠️ Low lighting, wide-shot face distance, or heavy compression reduces forensic certainty — try a closer, well-lit clip for a definitive REAL/FAKE call."
-            )
 
         if info.get("ground_truth") and reveal_truth:
             gt = info["ground_truth"]
@@ -406,8 +422,6 @@ if report:
                 st.success(f"Ground Truth Verification: Dataset label is **{gt}** — prediction matched (`{info.get('name')}`).")
             else:
                 st.warning(f"Dataset Ground Truth is **{gt}** (`{info.get('name')}`). Small validation clips can produce borderline tampering scores.")
-
-        display_frame = report["peak_frame"] if is_vid else report
 
         tab_vis, tab_sig, tab_vid = st.tabs([
             "🩻 Face Localization & Forensic Maps",
