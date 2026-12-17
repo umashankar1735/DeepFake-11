@@ -35,6 +35,8 @@ async def predict(file: UploadFile = File(...)):
 
     if ext in IMAGE_EXTS:
         res = analyze_image_bytes(raw)
+        if "error" in res:
+            raise HTTPException(status_code=422, detail=res["error"])
         return {
             "media_type": "image",
             "label": res["label"],

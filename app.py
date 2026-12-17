@@ -445,9 +445,15 @@ if report:
             rn = display_frame.get("resnet_fake_prob")
             fg = display_frame.get("forensic_fake_prob")
             sc1.metric("ResNet-18 FAKE Prob", f"{rn:.1f}%" if rn is not None else "N/A")
-            sc2.metric("Forensic Spectral Prob", f"{fg:.1f}%" if fg is not None else "N/A")
+            sc2.metric("Forensic Spectral Prob", f"{fg:.1f}%" if fg is not None else "N/A (Low-Vis Gated)")
             sc3.metric("Laplacian Sharpness", f"{display_frame['metrics']['laplacian_var']}")
             sc4.metric("ELA Residual Mean", f"{display_frame['metrics']['ela_mean']}")
+
+            sc5, sc6, sc7, sc8 = st.columns(4)
+            sc5.metric("Raw Face Width", f"{display_frame.get('min_face_dim', 0)} px")
+            sc6.metric("Frame Width Ratio", f"{display_frame.get('face_ratio', 0.0) * 100:.1f}%")
+            sc7.metric("Face Mean Luma", f"{display_frame.get('raw_luma', 0.0):.1f} / 255")
+            sc8.metric("High-Freq FFT Energy", f"{display_frame['metrics']['high_freq_energy']}")
 
         with tab_vid:
             if is_vid and report.get("frame_timeline"):
@@ -461,7 +467,8 @@ if report:
                         marker=dict(size=8),
                     )
                 )
-                fig.add_hline(y=50, line_dash="dash", line_color="#94a3b8", annotation_text="Tampering Threshold (50)")
+                fig.add_hline(y=58, line_dash="dash", line_color="#fb7185", annotation_text="FAKE Threshold (58)")
+                fig.add_hline(y=45, line_dash="dot", line_color="#34d399", annotation_text="REAL Cutoff (45)")
                 fig.update_layout(
                     title="Frame-by-Frame Suspicion Rating Timeline",
                     xaxis_title="Timestamp (seconds)",

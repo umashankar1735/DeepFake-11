@@ -4,7 +4,6 @@ __pycache__/
 *.py[cod]
 *.pkl
 *.pth
-!models/deepfake_resnet18_fp16.pth
 *.pt
 *.h5
 *.npy

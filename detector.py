@@ -18,7 +18,6 @@ BASE_DIR = Path(__file__).resolve().parent
 MODELS_DIR = BASE_DIR / "models"
 ULTRAFACE_ONNX_PATH = MODELS_DIR / "ultraface_320.onnx"
 ONNX_RESNET_PATH = MODELS_DIR / "deepfake_resnet18.onnx"
-FP16_RESNET_PATH = MODELS_DIR / "deepfake_resnet18_fp16.pth"
 ROOT_RESNET_PATH = BASE_DIR / "deepfake_model.pth"
 FORENSIC_MLP_PATH = MODELS_DIR / "forensic_mlp.json"
 
@@ -90,9 +89,7 @@ def _load_resnet():
     if _RESNET_CACHE is not None:
         return _RESNET_CACHE
 
-    ckpt_path = FP16_RESNET_PATH if FP16_RESNET_PATH.exists() else (
-        ROOT_RESNET_PATH if ROOT_RESNET_PATH.exists() else None
-    )
+    ckpt_path = ROOT_RESNET_PATH if ROOT_RESNET_PATH.exists() else None
     if ckpt_path is None:
         return None
 
@@ -533,8 +530,11 @@ def analyze_image_rgb(rgb: np.ndarray) -> dict:
 
 
 def analyze_image_bytes(image_bytes: bytes) -> dict:
-    pil_img = Image.open(image_bytes if hasattr(image_bytes, "read") else io.BytesIO(image_bytes)).convert("RGB")
-    return analyze_image_rgb(np.array(pil_img))
+    try:
+        pil_img = Image.open(image_bytes if hasattr(image_bytes, "read") else io.BytesIO(image_bytes)).convert("RGB")
+        return analyze_image_rgb(np.array(pil_img))
+    except Exception as err:
+        return {"error": f"Could not decode image file: {err}"}
 
 
 def analyze_video_bytes(video_bytes: bytes, suffix: str = ".mp4", max_frames: int = 12) -> dict:
