@@ -446,12 +446,27 @@ def _predict_resnet_prob(roi_128_rgb: np.ndarray) -> float | None:
     return None
 
 
-def _classify_probability(fake_prob: float, face_found: bool, min_face_dim: int = 128) -> tuple[str, float]:
-    # Distant wide-shot faces (<68 px native) or unlocalized crops lose fine tampering artifacts
-    if not face_found or min_face_dim < 68:
-        if fake_prob >= 0.80:
+def _classify_probability(
+    fake_prob: float,
+    face_found: bool,
+    min_face_dim: int = 128,
+    face_ratio: float = 0.15,
+    raw_luma: float = 110.0,
+) -> tuple[str, float]:
+    # Very dark shadows (<45 luma) or dim distant shots (<65 luma & <6% width) lack reliable forensic detail
+    severe_low_vis = (not face_found) or (raw_luma < 45.0) or (raw_luma < 65.0 and face_ratio < 0.06)
+    mild_low_vis = (min_face_dim < 68) or (face_ratio < 0.055)
+    if severe_low_vis:
+        if fake_prob >= 0.88:
             verdict = "FAKE"
-        elif fake_prob < 0.58:
+        elif fake_prob < 0.56:
+            verdict = "REAL"
+        else:
+            verdict = "INCONCLUSIVE"
+    elif mild_low_vis:
+        if fake_prob >= 0.78:
+            verdict = "FAKE"
+        elif fake_prob < 0.54:
             verdict = "REAL"
         else:
             verdict = "INCONCLUSIVE"
@@ -474,12 +489,14 @@ def _classify_probability(fake_prob: float, face_found: bool, min_face_dim: int 
 def analyze_image_rgb(rgb: np.ndarray) -> dict:
     roi, bbox, face_found, annotated_rgb = detect_largest_face_rgb(rgb)
     raw_face_px = min(bbox[2], bbox[3]) if bbox is not None else min(roi.shape[0], roi.shape[1])
-    min_dim = min(roi.shape[0], roi.shape[1]) if roi.size else 0
+    face_ratio = (bbox[2] / float(max(1, rgb.shape[1]))) if bbox is not None else 0.0
     roi_128_rgb = np.array(Image.fromarray(roi).resize((128, 128)))
+    raw_luma = float(roi_128_rgb.mean())
     vec, metrics, ela_heat, fft_heat = _extract_forensic_features_rgb(roi_128_rgb)
 
     resnet_prob = _predict_resnet_prob(roi_128_rgb)
-    forensic_prob = _predict_forensic_mlp_prob(vec) if (face_found and raw_face_px >= 68) else None
+    clear_face = face_found and raw_face_px >= 68 and face_ratio >= 0.065 and raw_luma >= 60.0
+    forensic_prob = _predict_forensic_mlp_prob(vec) if clear_face else None
 
     if resnet_prob is not None and forensic_prob is not None:
         fake_prob = 0.85 * resnet_prob + 0.15 * forensic_prob
@@ -491,7 +508,9 @@ def analyze_image_rgb(rgb: np.ndarray) -> dict:
         fake_prob = float(np.clip(0.5 + (metrics["ela_mean"] - 3.0) * 0.05, 0.05, 0.95))
 
     suspicion = int(np.clip(round(fake_prob * 100), 1, 99))
-    label, confidence = _classify_probability(fake_prob, face_found, min_face_dim=raw_face_px)
+    label, confidence = _classify_probability(
+        fake_prob, face_found, min_face_dim=raw_face_px, face_ratio=face_ratio, raw_luma=raw_luma
+    )
 
     return {
         "label": label,
@@ -502,6 +521,8 @@ def analyze_image_rgb(rgb: np.ndarray) -> dict:
         "forensic_fake_prob": round(forensic_prob * 100.0, 2) if forensic_prob is not None else None,
         "face_detected": face_found,
         "min_face_dim": int(raw_face_px),
+        "face_ratio": round(face_ratio, 4),
+        "raw_luma": round(raw_luma, 1),
         "bbox": bbox,
         "metrics": metrics,
         "annotated_rgb": annotated_rgb,
@@ -558,11 +579,15 @@ def analyze_video_bytes(video_bytes: bytes, suffix: str = ".mp4", max_frames: in
     eval_pool = localized if localized else frame_results
     has_localized = len(localized) > 0
     avg_dim = int(np.mean([r.get("min_face_dim", 128) for r in eval_pool]))
+    avg_ratio = float(np.mean([r.get("face_ratio", 0.15) for r in eval_pool]))
+    avg_luma = float(np.mean([r.get("raw_luma", 110.0) for r in eval_pool]))
 
     avg_fake = float(np.mean([r["fake_probability"] for r in eval_pool])) / 100.0
     fake_votes = sum(1 for r in eval_pool if r["label"] == "FAKE")
     real_votes = sum(1 for r in eval_pool if r["label"] == "REAL")
-    verdict, confidence = _classify_probability(avg_fake, has_localized, min_face_dim=avg_dim)
+    verdict, confidence = _classify_probability(
+        avg_fake, has_localized, min_face_dim=avg_dim, face_ratio=avg_ratio, raw_luma=avg_luma
+    )
     suspicion = int(np.clip(round(avg_fake * 100.0), 1, 99))
 
     peak_frame = max(eval_pool, key=lambda r: r["suspicion_score"])
