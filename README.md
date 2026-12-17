@@ -1,163 +1,63 @@
-# DeepFake-11
+# 🔍 DeepFakeDetect++ (`DeepFake-11`)
 
-DeepFake-11 is a Python deepfake-detection project built around frame extraction, transfer learning with ResNet-18, and video-level prediction by aggregating frame predictions. The repository contains the training and inference pipeline used for classifying media frames as `REAL` or `FAKE`.
+[![Python 3.9+](https://img.shields.io/badge/Python-3.9+-3776AB?style=for-the-badge&logo=python&logoColor=white)](https://www.python.org/)
+[![PyTorch](https://img.shields.io/badge/PyTorch-ResNet--18-EE4C2C?style=for-the-badge&logo=pytorch&logoColor=white)](https://pytorch.org/)
+[![Streamlit](https://img.shields.io/badge/Streamlit-Web%20App-e11d48?style=for-the-badge&logo=streamlit&logoColor=white)](https://streamlit.io/)
+[![FastAPI](https://img.shields.io/badge/FastAPI-Backend-059669?style=for-the-badge&logo=fastapi&logoColor=white)](https://fastapi.tiangolo.com/)
 
-The project is suitable for reviewers who want to inspect the complete workflow: dataset metadata, extracted frame samples, model training code, FastAPI inference code, and command-line prediction scripts.
+DeepFakeDetect++ (**Team Quantumania**) is an end-to-end facial media authenticity system combining OpenCV Haar Cascade face localization, a fine-tuned **PyTorch ResNet-18** classifier, **Error Level Analysis (ELA) & 2D FFT spectral forensics**, multi-frame video timeline aggregation, and both an interactive **Streamlit web interface** (`app.py`) and a **FastAPI `/predict/` endpoint** (`main.py`).
 
-## Features
+---
 
-- Extracts representative frames from videos using OpenCV.
-- Builds labels from DeepFake Detection Challenge-style metadata.
-- Trains a binary ResNet-18 classifier with PyTorch transfer learning.
-- Saves the best checkpoint as `deepfake_model.pth`.
-- Supports single-video and folder-based video prediction.
-- Provides a FastAPI `/predict/` endpoint for uploaded videos.
+## 🧠 Key Features
 
-## Repository Layout
+- **Interactive Forensic Web App (`app.py`):** Dark-themed scanner supporting image (`JPG`, `PNG`, `WEBP`) and video (`MP4`, `MOV`, `AVI`) uploads plus **154 preloaded DFDC benchmark sample frames** (`extracted_frames/`).
+- **Face-Localized ResNet-18 + Forensic Ensemble (`detector.py`):** Detects the primary facial bounding box, runs aligned `128×128` ResNet-18 inference alongside a GradientBoosting Spectral/ELA classifier, and outputs a **1–100 Suspicion Rating** and **Confidence %**.
+- **Visual Forensic Evidence:** Displays **Face Bounding Box**, **Aligned Face ROI**, **Error Level Analysis (ELA) heatmap**, **2D FFT Frequency Spectrum**, and an interactive Plotly **Frame-by-Frame Suspicion Timeline** for uploaded videos.
+- **FastAPI Backend (`main.py`):** Exposes `GET /health` and `POST /predict/` supporting both image and video uploads.
 
-```text
-.
-├── extracted_frames/        # Sample extracted frames named with REAL/FAKE labels
-├── docs/
-│   └── SUBMISSION_CHECKLIST.md
-├── extract_frames.py        # Extract one frame per source video from metadata
-├── main.py                  # FastAPI video prediction endpoint
-├── metadata.json            # Source video metadata and labels
-├── predict_frames.py        # Predict one video from sampled frames
-├── predict_multivideo.py    # Predict every .mp4 in test_videos/
-├── requirements.txt         # Python dependencies
-└── train_model.py           # Train the ResNet-18 classifier
-```
+---
 
-## Dataset Notes
-
-The tracked `extracted_frames/` folder contains sample frames derived from labeled videos. The full training videos are intentionally not committed because video datasets and trained model files are large.
-
-The scripts support either of these layouts:
+## 📂 Repository Structure
 
 ```text
-extracted_frames/
-metadata.json
+DeepFake-11/
+├── .streamlit/
+│   └── config.toml                   # Dark cyber UI theme
+├── models/
+│   ├── deepfake_resnet18_fp16.pth    # Pre-trained Face-ROI ResNet-18 weights (21 MB)
+│   └── forensic_gb.joblib            # Spectral/ELA GradientBoosting classifier
+├── extracted_frames/                 # 154 labeled DFDC frames (77 REAL / 77 FAKE)
+├── app.py                            # Streamlit forensic scanner web UI
+├── detector.py                       # Shared ResNet-18 + ELA/FFT + video engine
+├── main.py                           # FastAPI prediction service
+├── train_model.py                    # ResNet-18 training pipeline
+├── extract_frames.py                 # Video frame extractor from metadata.json
+├── predict_frames.py                 # Single-video CLI predictor
+├── predict_multivideo.py             # Batch folder video predictor
+└── requirements.txt
 ```
 
-or:
+---
 
-```text
-data/
-├── extracted_frames/
-├── metadata.json
-└── train_sample_videos/
-```
+## 🛠️ Run Locally
 
-Use the second layout when you have the full video dataset locally and want to regenerate frames.
+1. **Install dependencies (Python 3.9+):**
+   ```bash
+   git clone https://github.com/umashankar1735/DeepFake-11.git
+   cd DeepFake-11
+   python -m venv .venv
+   source .venv/bin/activate     # Windows: .venv\Scripts\activate
+   pip install -r requirements.txt
+   ```
 
-## Setup
+2. **Launch the Streamlit Web App:**
+   ```bash
+   streamlit run app.py
+   ```
 
-Use Python 3.10 or newer.
-
-```bash
-python -m venv .venv
-source .venv/bin/activate
-pip install -r requirements.txt
-```
-
-On Windows:
-
-```bash
-python -m venv .venv
-.venv\Scripts\activate
-pip install -r requirements.txt
-```
-
-## Train the Model
-
-Train from the sample frame dataset:
-
-```bash
-python train_model.py
-```
-
-The training script:
-
-- reads frames from `extracted_frames/` or `data/extracted_frames/`;
-- infers labels from filenames containing `REAL` or `FAKE`;
-- fine-tunes the final ResNet-18 block and classifier head;
-- writes the best checkpoint to `deepfake_model.pth`.
-
-Model checkpoints are ignored by Git because they can be large. Keep the trained `deepfake_model.pth` locally or share it separately when required by a reviewer.
-
-## Regenerate Frames
-
-If you have the source videos locally, place them in:
-
-```text
-data/train_sample_videos/
-```
-
-and place the metadata at:
-
-```text
-data/metadata.json
-```
-
-Then run:
-
-```bash
-python extract_frames.py
-```
-
-The script writes labeled frames to `data/extracted_frames/`.
-
-## Predict a Video
-
-After training or placing a compatible `deepfake_model.pth` in the project root, call the helper from Python:
-
-```python
-from pathlib import Path
-from predict_frames import predict_video
-
-predict_video(Path("test_videos/sample.mp4"))
-```
-
-For batch prediction, place `.mp4` files in `test_videos/` and run:
-
-```bash
-python predict_multivideo.py
-```
-
-## Run the API
-
-After a model checkpoint exists:
-
-```bash
-uvicorn main:app --reload
-```
-
-Send a video file to:
-
-```text
-POST /predict/
-```
-
-The response contains:
-
-```json
-{
-  "label": "REAL",
-  "confidence": 92.35
-}
-```
-
-## Current Limitations
-
-- The repository does not include the original video dataset or trained model checkpoint.
-- The included frames are a compact sample suitable for code review and pipeline validation, not a production-scale dataset.
-- Model quality depends on the training dataset size, class balance, and preprocessing choices.
-
-## Team
-
-- K. Sai Uma Shankar
-- G. Ram Trilok
-- A. Shiva Krishna
-- R. Navaneeth
-- G. Manideep
+3. **Or run the FastAPI backend:**
+   ```bash
+   uvicorn main:app --reload
+   ```
+   Test with `GET /health` or `POST /predict/` (`multipart/form-data` with an image or video `file`).
